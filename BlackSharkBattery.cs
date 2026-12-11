@@ -6,8 +6,10 @@ using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
 
 // CoreAudio COM interfaces for checking whether audio is currently playing
 [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"), ComImport]
@@ -29,41 +31,199 @@ interface IAudioMeterInformation {
     int GetPeakValue(out float pfPeak);
 }
 
+static class NativeHid
+{
+    public const int DIGCF_PRESENT = 0x00000002;
+    public const int DIGCF_DEVICEINTERFACE = 0x00000010;
+    public const uint GENERIC_READ = 0x80000000;
+    public const uint FILE_SHARE_READ = 0x00000001;
+    public const uint FILE_SHARE_WRITE = 0x00000002;
+    public const uint OPEN_EXISTING = 3;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SP_DEVICE_INTERFACE_DATA
+    {
+        public int cbSize;
+        public Guid InterfaceClassGuid;
+        public int Flags;
+        public IntPtr Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    public struct SP_DEVICE_INTERFACE_DETAIL_DATA
+    {
+        public int cbSize;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 1024)]
+        public string DevicePath;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HIDD_ATTRIBUTES
+    {
+        public int Size;
+        public ushort VendorID;
+        public ushort ProductID;
+        public ushort VersionNumber;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HIDP_CAPS
+    {
+        public ushort Usage;
+        public ushort UsagePage;
+        public ushort InputReportByteLength;
+        public ushort OutputReportByteLength;
+        public ushort FeatureReportByteLength;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)]
+        public ushort[] Reserved;
+        public ushort NumberLinkCollectionNodes;
+        public ushort NumberInputButtonCaps;
+        public ushort NumberInputValueCaps;
+        public ushort NumberInputDataIndices;
+        public ushort NumberOutputButtonCaps;
+        public ushort NumberOutputValueCaps;
+        public ushort NumberOutputDataIndices;
+        public ushort NumberFeatureButtonCaps;
+        public ushort NumberFeatureValueCaps;
+        public ushort NumberFeatureDataIndices;
+    }
+
+    [DllImport("hid.dll", SetLastError = true)]
+    public static extern void HidD_GetHidGuid(out Guid hidGuid);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    public static extern bool HidD_GetAttributes(SafeFileHandle hidDeviceObject, ref HIDD_ATTRIBUTES attributes);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    public static extern bool HidD_GetPreparsedData(SafeFileHandle hidDeviceObject, out IntPtr preparsedData);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    public static extern bool HidD_FreePreparsedData(IntPtr preparsedData);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    public static extern int HidP_GetCaps(IntPtr preparsedData, out HIDP_CAPS capabilities);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    public static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, IntPtr enumerator, IntPtr hwndParent, int flags);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    public static extern bool SetupDiEnumDeviceInterfaces(IntPtr deviceInfoSet, IntPtr deviceInfoData, ref Guid interfaceClassGuid, int memberIndex, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData);
+
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr deviceInfoSet, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData, ref SP_DEVICE_INTERFACE_DETAIL_DATA deviceInterfaceDetailData, int deviceInterfaceDetailDataSize, out int requiredSize, IntPtr deviceInfoData);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    public static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern SafeFileHandle CreateFile(string fileName, uint desiredAccess, uint shareMode, IntPtr securityAttributes, uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+
+    public static string FindDevicePath(ushort vid, ushort pid, ushort usagePage, ushort usage, out int inputReportLen)
+    {
+        inputReportLen = 64;
+        Guid hidGuid;
+        HidD_GetHidGuid(out hidGuid);
+
+        IntPtr devInfo = SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (devInfo == IntPtr.Zero || devInfo == new IntPtr(-1)) return null;
+
+        try
+        {
+            var ifaceData = new SP_DEVICE_INTERFACE_DATA();
+            ifaceData.cbSize = Marshal.SizeOf(ifaceData);
+
+            for (int i = 0; SetupDiEnumDeviceInterfaces(devInfo, IntPtr.Zero, ref hidGuid, i, ref ifaceData); i++)
+            {
+                var detail = new SP_DEVICE_INTERFACE_DETAIL_DATA();
+                detail.cbSize = IntPtr.Size == 8 ? 8 : 4 + Marshal.SystemDefaultCharSize;
+                int reqSize;
+                if (!SetupDiGetDeviceInterfaceDetail(devInfo, ref ifaceData, ref detail, Marshal.SizeOf(detail), out reqSize, IntPtr.Zero))
+                    continue;
+
+                using (var handle = CreateFile(detail.DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+                {
+                    if (handle.IsInvalid) continue;
+                    var attr = new HIDD_ATTRIBUTES { Size = Marshal.SizeOf(typeof(HIDD_ATTRIBUTES)) };
+                    if (!HidD_GetAttributes(handle, ref attr)) continue;
+                    if (attr.VendorID != vid || attr.ProductID != pid) continue;
+
+                    IntPtr preparsed;
+                    if (!HidD_GetPreparsedData(handle, out preparsed)) continue;
+                    try
+                    {
+                        HIDP_CAPS caps;
+                        if (HidP_GetCaps(preparsed, out caps) == 0x00110000) // HIDP_STATUS_SUCCESS
+                        {
+                            if (caps.UsagePage == usagePage && caps.Usage == usage)
+                            {
+                                inputReportLen = caps.InputReportByteLength > 0 ? caps.InputReportByteLength : 64;
+                                return detail.DevicePath;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        HidD_FreePreparsedData(preparsed);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            SetupDiDestroyDeviceInfoList(devInfo);
+        }
+        return null;
+    }
+}
+
 class BlackSharkBatteryApp : ApplicationContext
 {
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool DestroyIcon(IntPtr hIcon);
 
+    private const ushort RAZER_VID = 0x1532;
+    private const ushort BLACKSHARK_PS_PID = 0x1014;
+    private const ushort VENDOR_USAGE_PAGE = 0xFF00;
+    private const ushort VENDOR_USAGE = 0x0001;
+
     private NotifyIcon notifyIcon;
     private ToolStripMenuItem statusItem;
+    private ToolStripMenuItem modeItem;
     private ToolStripMenuItem autoStartItem;
-    private Timer timer;
     private IntPtr currentIconHandle = IntPtr.Zero;
+    private SynchronizationContext uiContext;
 
     private readonly string selfPath = Application.ExecutablePath;
     private readonly string exePath;
     private readonly string startupLnk;
 
-    private int lastLevel = -1;
-    private string lastStatus = "";
+    private int currentLevel = -1;
+    private bool isCharging = false;
     private string lastVoltage = "";
-    private string lastSuccessTime = "";
+    private string lastUpdateTime = "";
+    private string lastSource = "";
 
-    // Concurrency & cooldown protection to prevent locking up the 1532:1014 dongle
+    private volatile bool running = true;
+    private SafeFileHandle activeHidHandle = null;
+    private Thread hidThread;
+
+    // Manual query cooldown
     private bool isQuerying = false;
     private DateTime lastQueryUtc = DateTime.MinValue;
     private const int CooldownSeconds = 10;
 
     public BlackSharkBatteryApp()
     {
+        uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
         exePath = Path.Combine(Path.GetDirectoryName(selfPath), "headsetcontrol.exe");
         startupLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "BlackSharkBatteryTray.lnk");
 
         notifyIcon = new NotifyIcon();
         var menu = new ContextMenuStrip();
 
-        statusItem = new ToolStripMenuItem("正在读取电量...") { Enabled = false };
-        var refreshItem = new ToolStripMenuItem("立即刷新", null, (s, e) => UpdateTray(true));
+        statusItem = new ToolStripMenuItem("正在监听耳机推送...") { Enabled = false };
+        modeItem = new ToolStripMenuItem("模式: 纯被动 HID 监听 (零断音)") { Enabled = false };
+        var refreshItem = new ToolStripMenuItem("手动读取一次 (需静音)", null, (s, e) => ManualQueryOnce());
         autoStartItem = new ToolStripMenuItem("开机自动启动")
         {
             CheckOnClick = true,
@@ -74,6 +234,7 @@ class BlackSharkBatteryApp : ApplicationContext
         var exitItem = new ToolStripMenuItem("退出", null, (s, e) => ExitApp());
 
         menu.Items.Add(statusItem);
+        menu.Items.Add(modeItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(refreshItem);
         menu.Items.Add(autoStartItem);
@@ -83,18 +244,122 @@ class BlackSharkBatteryApp : ApplicationContext
         notifyIcon.ContextMenuStrip = menu;
         notifyIcon.MouseClick += (s, e) =>
         {
-            if (e.Button == MouseButtons.Left) UpdateTray(true);
+            if (e.Button == MouseButtons.Left) ManualQueryOnce();
         };
 
         SetIcon("--", Color.FromArgb(255, 110, 110, 110), Color.White);
-        notifyIcon.Text = "BlackShark V2 Pro: 正在读取...";
+        notifyIcon.Text = "BlackShark V2 Pro: 等待电量推送...";
         notifyIcon.Visible = true;
 
-        UpdateTray(false);
+        // Start passive HID listener thread (never switches dongle mode, zero audio interruption)
+        hidThread = new Thread(HidListenerLoop) { IsBackground = true };
+        hidThread.Start();
 
-        timer = new Timer { Interval = 120000 }; // 2 minutes
-        timer.Tick += (s, e) => UpdateTray(false);
-        timer.Start();
+        // One-time initial read on startup (only if silent & headsetcontrol.exe exists)
+        ManualQueryOnce();
+    }
+
+    private void HidListenerLoop()
+    {
+        while (running)
+        {
+            int reportLen;
+            string path = NativeHid.FindDevicePath(RAZER_VID, BLACKSHARK_PS_PID, VENDOR_USAGE_PAGE, VENDOR_USAGE, out reportLen);
+            if (path == null)
+            {
+                uiContext.Post(_ => OnDongleDisconnected(), null);
+                Thread.Sleep(3000);
+                continue;
+            }
+
+            try
+            {
+                using (var handle = NativeHid.CreateFile(path, NativeHid.GENERIC_READ, NativeHid.FILE_SHARE_READ | NativeHid.FILE_SHARE_WRITE, IntPtr.Zero, NativeHid.OPEN_EXISTING, 0, IntPtr.Zero))
+                {
+                    if (handle.IsInvalid)
+                    {
+                        Thread.Sleep(3000);
+                        continue;
+                    }
+                    activeHidHandle = handle;
+
+                    using (var fs = new FileStream(handle, FileAccess.Read, reportLen, false))
+                    {
+                        byte[] buf = new byte[reportLen];
+                        while (running)
+                        {
+                            int n = fs.Read(buf, 0, buf.Length);
+                            if (n <= 0) break;
+                            ParseHidReport(buf, n);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Device unplugged or handle closed on exit
+            }
+            finally
+            {
+                activeHidHandle = null;
+            }
+
+            if (running) Thread.Sleep(2000);
+        }
+    }
+
+    // Matches Razer BlackShark V2 Pro PS customer frames:
+    // 02 0e 50 49 08 .. .. .. .. .. 04 00 <id> <dir> 01 <value>
+    // id 0x21 = battery percent (0..100)
+    // id 0x2a = charge state (0=no charger, 1=charging, 2=full)
+    private void ParseHidReport(byte[] report, int len)
+    {
+        if (len < 16) return;
+        if (report[0] != 0x02) return;
+        int validLen = Math.Min(len, 2 + report[1]);
+        if (validLen < 16) return;
+        if (report[2] != 0x50 || report[3] != 0x49) return; // "PI"
+        if (report[4] != 0x08) return; // FRAME_CUSTOM
+        if (report[10] != 0x04 || report[11] != 0x00) return;
+        if (report[13] != 0x01 && report[13] != 0x02) return; // REPLY or NOTIFY
+        if (report[14] != 0x01) return;
+
+        byte id = report[12];
+        byte val = report[15];
+
+        if (id == 0x21 && val <= 100)
+        {
+            uiContext.Post(_ =>
+            {
+                currentLevel = val;
+                lastUpdateTime = DateTime.Now.ToString("HH:mm");
+                lastSource = "HID 实时推送";
+                RefreshTrayUI();
+            }, null);
+        }
+        else if (id == 0x2a && val <= 2)
+        {
+            uiContext.Post(_ =>
+            {
+                isCharging = (val == 1);
+                lastUpdateTime = DateTime.Now.ToString("HH:mm");
+                lastSource = "HID 实时推送";
+                RefreshTrayUI();
+            }, null);
+        }
+    }
+
+    private void OnDongleDisconnected()
+    {
+        if (currentLevel != -1)
+        {
+            currentLevel = -1;
+            isCharging = false;
+            lastVoltage = "";
+            SetIcon("--", Color.FromArgb(255, 110, 110, 110), Color.White);
+            notifyIcon.Text = "BlackShark V2 Pro: 接收器未连接";
+            statusItem.Text = "状态: 2.4G 接收器未连接";
+        }
     }
 
     private bool IsAudioPlaying()
@@ -118,36 +383,12 @@ class BlackSharkBatteryApp : ApplicationContext
         }
     }
 
-    private async void UpdateTray(bool isManual)
+    private async void ManualQueryOnce()
     {
-        if (!File.Exists(exePath))
-        {
-            SetIcon("!", Color.FromArgb(255, 220, 53, 69), Color.White);
-            notifyIcon.Text = "未找到 headsetcontrol.exe\n请将其放在同目录下";
-            statusItem.Text = "错误: 同目录缺少 headsetcontrol.exe";
-            return;
-        }
-
+        if (!File.Exists(exePath)) return;
         if (isQuerying) return;
-
-        var elapsed = (DateTime.UtcNow - lastQueryUtc).TotalSeconds;
-        if (elapsed < CooldownSeconds) return;
-
-        if (IsAudioPlaying())
-        {
-            if (lastLevel >= 0)
-            {
-                string voltStr = string.IsNullOrEmpty(lastVoltage) ? "" : " (" + lastVoltage + ")";
-                notifyIcon.Text = string.Format("BlackShark V2 Pro: {0}% (播放中跳过)\n上次读取 {1}", lastLevel, lastSuccessTime);
-                statusItem.Text = string.Format("电量: {0}% (播放中已跳过，上次 {1}){2}", lastLevel, lastSuccessTime, voltStr);
-            }
-            else
-            {
-                notifyIcon.Text = "BlackShark V2 Pro: 音频播放中\n暂停声音后自动读取";
-                statusItem.Text = "状态: 音频播放中，暂不查询以防断音";
-            }
-            return;
-        }
+        if ((DateTime.UtcNow - lastQueryUtc).TotalSeconds < CooldownSeconds) return;
+        if (IsAudioPlaying()) return;
 
         isQuerying = true;
         lastQueryUtc = DateTime.UtcNow;
@@ -155,7 +396,6 @@ class BlackSharkBatteryApp : ApplicationContext
         int level = -1;
         string status = "";
         string voltage = "";
-        bool deviceFound = false;
 
         await Task.Run(() =>
         {
@@ -175,8 +415,6 @@ class BlackSharkBatteryApp : ApplicationContext
                     string output = proc.StandardOutput.ReadToEnd();
                     proc.WaitForExit(5000);
 
-                    deviceFound = Regex.IsMatch(output, @"Found\s+[1-9]\d*\s+supported device");
-
                     var mStatus = Regex.Match(output, @"Status:\s*(\S+)");
                     if (mStatus.Success) status = mStatus.Groups[1].Value;
 
@@ -192,65 +430,48 @@ class BlackSharkBatteryApp : ApplicationContext
 
         isQuerying = false;
 
-        string now = DateTime.Now.ToString("HH:mm");
-        string iconText;
-        Color bgColor;
-
         if (level >= 0)
         {
-            lastLevel = level;
-            lastStatus = status;
+            currentLevel = level;
+            isCharging = (status == "BATTERY_CHARGING");
             lastVoltage = voltage;
-            lastSuccessTime = now;
-
-            iconText = level.ToString();
-            string stateText = GetStateText(level, status, out bgColor);
-            string voltStr = string.IsNullOrEmpty(voltage) ? "" : " (" + voltage + ")";
-            notifyIcon.Text = string.Format("BlackShark V2 Pro: {0}% {1}\n更新于 {2}", level, stateText, now);
-            statusItem.Text = string.Format("电量: {0}% ({1}){2}", level, stateText, voltStr);
+            lastUpdateTime = DateTime.Now.ToString("HH:mm");
+            lastSource = "初始读取";
+            RefreshTrayUI();
         }
-        else if (deviceFound && lastLevel >= 0)
+    }
+
+    private void RefreshTrayUI()
+    {
+        if (currentLevel < 0) return;
+
+        Color bgColor;
+        string stateText;
+        if (isCharging)
         {
-            iconText = lastLevel.ToString();
-            GetStateText(lastLevel, lastStatus, out bgColor);
-            string voltStr = string.IsNullOrEmpty(lastVoltage) ? "" : " (" + lastVoltage + ")";
-            notifyIcon.Text = string.Format("BlackShark V2 Pro: {0}% (缓存)\n上次读取 {1}", lastLevel, lastSuccessTime);
-            statusItem.Text = string.Format("电量: {0}% (忙/休眠，上次 {1}){2}", lastLevel, lastSuccessTime, voltStr);
+            bgColor = Color.FromArgb(255, 0, 120, 215);
+            stateText = "充电中";
+        }
+        else if (currentLevel <= 20)
+        {
+            bgColor = Color.FromArgb(255, 220, 53, 69);
+            stateText = "低电量";
+        }
+        else if (currentLevel <= 45)
+        {
+            bgColor = Color.FromArgb(255, 230, 145, 0);
+            stateText = "正常";
         }
         else
         {
-            if (!deviceFound)
-            {
-                lastLevel = -1;
-            }
-            iconText = "--";
-            bgColor = Color.FromArgb(255, 110, 110, 110);
-            notifyIcon.Text = string.Format("BlackShark V2 Pro: 未连接/休眠\n检查于 {0}", now);
-            statusItem.Text = string.Format("状态: 未连接或休眠 ({0})", now);
+            bgColor = Color.FromArgb(255, 34, 177, 76);
+            stateText = "正常";
         }
 
-        SetIcon(iconText, bgColor, Color.White);
-    }
-
-    private string GetStateText(int level, string status, out Color bgColor)
-    {
-        if (status == "BATTERY_CHARGING")
-        {
-            bgColor = Color.FromArgb(255, 0, 120, 215);
-            return "充电中";
-        }
-        if (level <= 20)
-        {
-            bgColor = Color.FromArgb(255, 220, 53, 69);
-            return "低电量";
-        }
-        if (level <= 45)
-        {
-            bgColor = Color.FromArgb(255, 230, 145, 0);
-            return "正常";
-        }
-        bgColor = Color.FromArgb(255, 34, 177, 76);
-        return "正常";
+        string voltStr = string.IsNullOrEmpty(lastVoltage) ? "" : " (" + lastVoltage + ")";
+        notifyIcon.Text = string.Format("BlackShark V2 Pro: {0}% {1}\n{2} {3}", currentLevel, stateText, lastSource, lastUpdateTime);
+        statusItem.Text = string.Format("电量: {0}% ({1}){2} [{3}]", currentLevel, stateText, voltStr, lastUpdateTime);
+        SetIcon(currentLevel.ToString(), bgColor, Color.White);
     }
 
     private void SetIcon(string text, Color bg, Color fg)
@@ -306,7 +527,8 @@ class BlackSharkBatteryApp : ApplicationContext
 
     private void ExitApp()
     {
-        timer.Stop();
+        running = false;
+        try { if (activeHidHandle != null && !activeHidHandle.IsClosed) activeHidHandle.Close(); } catch { }
         notifyIcon.Visible = false;
         notifyIcon.Dispose();
         if (currentIconHandle != IntPtr.Zero) DestroyIcon(currentIconHandle);

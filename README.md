@@ -18,10 +18,9 @@
 
 ### 核心特性
 
+- **纯被动 USB HID 监听（v2.0 零断音）**：直接通过 Windows 原生 HID API 监听 `1532:1014`（Usage Page `0xFF00`, Usage `0x0001`）在正常音频模式下主动推送的电量与充电状态帧（`id 0x21` / `0x2a`）。**全程不切换接收器模式，彻底告别断音**，电量每变化 1% 或插拔充电线都会实时更新。
 - **动态任务栏电量图标**：圆形数字徽章，支持颜色状态区分（绿色充足 / 橙色 ≤45% / 红色 ≤20% / 蓝色充电中 / 灰色未连接）。
-- **音频播放检测（防断音）**：查询前通过 Windows CoreAudio 检测当前是否有音频正在播放，**有声音时自动跳过查询**，避免干扰 2.4G 接收器。
-- **防连点 + 冷却保护**：内置异步查询锁与 10 秒冷却时间，防止并发调用把接收器卡死。
-- **智能电量缓存**：音频播放或休眠间隙无法读取时，继续保持显示上次有效电量，不会频繁闪烁成 `--`。
+- **可选初始读取**：启动时若同目录存在 `headsetcontrol.exe` 且当前无音频播放，会自动读取一次初始电量；之后全程纯被动监听，不再定时轮询。
 - **零外部运行库依赖**：纯 C# WinForms 编写，使用 Windows 自带的 `.NET Framework 4.x` 编译即可运行，支持右键一键开启「开机自动启动」。
 
 ### 使用方法
@@ -53,10 +52,9 @@ Razer Synapse on Windows does not support the PlayStation edition of the BlackSh
 
 ### Features
 
-- **Dynamic Tray Icon**: Crisp circular battery percentage badge with color indicators (Green = good, Orange ≤45%, Red ≤20%, Blue = charging, Gray `--` = disconnected/idle).
-- **Audio Activity Detection**: Uses Windows CoreAudio (`IAudioMeterInformation`) to check if audio is currently playing — **automatically skips polling while audio is active** to prevent dongle audio dropouts.
-- **Anti-Concurrency & Cooldown**: Async execution with a busy lock and 10-second cooldown prevents overlapping `headsetcontrol.exe` calls.
-- **Smart Battery Caching**: Retains the last known battery reading while audio is playing or the headset is busy instead of flashing `--`.
+- **Pure Passive USB HID Listener (v2.0, Zero Audio Dropouts)**: Uses Windows native HID APIs to passively listen to unsolicited battery & charging notification frames (`id 0x21` / `0x2a`) pushed by `1532:1014` (Usage Page `0xFF00`, Usage `0x0001`) in normal audio mode. **Never switches the dongle to remote mode** — updates in real time on every 1% change or charger plug/unplug.
+- **Dynamic Tray Icon**: Crisp circular battery percentage badge with color indicators (Green = good, Orange ≤45%, Red ≤20%, Blue = charging, Gray `--` = disconnected).
+- **Optional One-Time Initial Read**: If `headsetcontrol.exe` is present in the same folder and no audio is playing, performs a single initial read on startup, then relies purely on passive HID notifications with no periodic polling.
 - **Zero External Runtime Dependencies**: Single-file C# WinForms app compiled with Windows' built-in `.NET Framework 4.x`, with a built-in auto-start toggle.
 
 ### Usage
