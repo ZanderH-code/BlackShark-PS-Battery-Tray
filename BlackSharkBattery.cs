@@ -195,6 +195,7 @@ class BlackSharkBatteryApp : ApplicationContext
 
     private readonly string selfPath = Application.ExecutablePath;
     private readonly string exePath;
+    private readonly string cachePath;
     private readonly string startupLnk;
 
     private int currentLevel = -1;
@@ -202,6 +203,8 @@ class BlackSharkBatteryApp : ApplicationContext
     private string lastVoltage = "";
     private string lastUpdateTime = "";
     private string lastSource = "";
+    private bool hasFreshReading = false;
+    private System.Windows.Forms.Timer initTimer;
 
     private volatile bool running = true;
     private SafeFileHandle activeHidHandle = null;
@@ -215,7 +218,9 @@ class BlackSharkBatteryApp : ApplicationContext
     public BlackSharkBatteryApp()
     {
         uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
-        exePath = Path.Combine(Path.GetDirectoryName(selfPath), "headsetcontrol.exe");
+        string baseDir = Path.GetDirectoryName(selfPath);
+        exePath = Path.Combine(baseDir, "headsetcontrol.exe");
+        cachePath = Path.Combine(baseDir, "last_battery.txt");
         startupLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "BlackSharkBatteryTray.lnk");
 
         notifyIcon = new NotifyIcon();
@@ -249,14 +254,59 @@ class BlackSharkBatteryApp : ApplicationContext
 
         SetIcon("--", Color.FromArgb(255, 110, 110, 110), Color.White);
         notifyIcon.Text = "BlackShark V2 Pro: 等待电量推送...";
+        LoadCachedBattery();
         notifyIcon.Visible = true;
 
         // Start passive HID listener thread (never switches dongle mode, zero audio interruption)
         hidThread = new Thread(HidListenerLoop) { IsBackground = true };
         hidThread.Start();
 
-        // One-time initial read on startup (only if silent & headsetcontrol.exe exists)
+        // One-time initial read: if audio is playing at startup, wait until the first silent gap,
+        // read ONCE, then stop this timer permanently.
+        initTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+        initTimer.Tick += (s, e) =>
+        {
+            if (hasFreshReading)
+            {
+                initTimer.Stop();
+                return;
+            }
+            if (!IsAudioPlaying())
+            {
+                ManualQueryOnce();
+            }
+        };
+        initTimer.Start();
+
         ManualQueryOnce();
+    }
+
+    private void LoadCachedBattery()
+    {
+        try
+        {
+            if (!File.Exists(cachePath)) return;
+            string[] parts = File.ReadAllText(cachePath).Trim().Split('|');
+            int lvl;
+            if (parts.Length >= 2 && int.TryParse(parts[0], out lvl) && lvl >= 0 && lvl <= 100)
+            {
+                currentLevel = lvl;
+                lastUpdateTime = parts[1];
+                lastSource = "上次记录";
+                RefreshTrayUI(false);
+            }
+        }
+        catch { }
+    }
+
+    private void SaveCachedBattery()
+    {
+        try
+        {
+            if (currentLevel >= 0)
+                File.WriteAllText(cachePath, currentLevel + "|" + lastUpdateTime);
+        }
+        catch { }
     }
 
     private void HidListenerLoop()
@@ -332,9 +382,11 @@ class BlackSharkBatteryApp : ApplicationContext
             uiContext.Post(_ =>
             {
                 currentLevel = val;
+                hasFreshReading = true;
+                if (initTimer != null) initTimer.Stop();
                 lastUpdateTime = DateTime.Now.ToString("HH:mm");
                 lastSource = "HID 实时推送";
-                RefreshTrayUI();
+                RefreshTrayUI(true);
             }, null);
         }
         else if (id == 0x2a && val <= 2)
@@ -344,7 +396,7 @@ class BlackSharkBatteryApp : ApplicationContext
                 isCharging = (val == 1);
                 lastUpdateTime = DateTime.Now.ToString("HH:mm");
                 lastSource = "HID 实时推送";
-                RefreshTrayUI();
+                RefreshTrayUI(false);
             }, null);
         }
     }
@@ -433,17 +485,20 @@ class BlackSharkBatteryApp : ApplicationContext
         if (level >= 0)
         {
             currentLevel = level;
+            hasFreshReading = true;
+            if (initTimer != null) initTimer.Stop();
             isCharging = (status == "BATTERY_CHARGING");
             lastVoltage = voltage;
             lastUpdateTime = DateTime.Now.ToString("HH:mm");
             lastSource = "初始读取";
-            RefreshTrayUI();
+            RefreshTrayUI(true);
         }
     }
 
-    private void RefreshTrayUI()
+    private void RefreshTrayUI(bool saveCache)
     {
         if (currentLevel < 0) return;
+        if (saveCache) SaveCachedBattery();
 
         Color bgColor;
         string stateText;
@@ -528,6 +583,7 @@ class BlackSharkBatteryApp : ApplicationContext
     private void ExitApp()
     {
         running = false;
+        if (initTimer != null) initTimer.Stop();
         try { if (activeHidHandle != null && !activeHidHandle.IsClosed) activeHidHandle.Close(); } catch { }
         notifyIcon.Visible = false;
         notifyIcon.Dispose();
