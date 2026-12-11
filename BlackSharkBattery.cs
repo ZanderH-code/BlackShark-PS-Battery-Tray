@@ -9,6 +9,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 // CoreAudio COM interfaces for checking whether audio is currently playing
@@ -196,7 +197,9 @@ class BlackSharkBatteryApp : ApplicationContext
     private readonly string selfPath = Application.ExecutablePath;
     private readonly string exePath;
     private readonly string cachePath;
+    private readonly string logPath;
     private readonly string startupLnk;
+    private readonly object logLock = new object();
 
     private int currentLevel = -1;
     private bool isCharging = false;
@@ -221,7 +224,12 @@ class BlackSharkBatteryApp : ApplicationContext
         string baseDir = Path.GetDirectoryName(selfPath);
         exePath = Path.Combine(baseDir, "headsetcontrol.exe");
         cachePath = Path.Combine(baseDir, "last_battery.txt");
+        logPath = Path.Combine(baseDir, "battery.log");
         startupLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "BlackSharkBatteryTray.lnk");
+
+        Log("App started (v2.1.0)");
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
 
         notifyIcon = new NotifyIcon();
         var menu = new ContextMenuStrip();
@@ -229,6 +237,7 @@ class BlackSharkBatteryApp : ApplicationContext
         statusItem = new ToolStripMenuItem("正在监听耳机推送...") { Enabled = false };
         modeItem = new ToolStripMenuItem("模式: 纯被动 HID 监听 (零断音)") { Enabled = false };
         var refreshItem = new ToolStripMenuItem("手动读取一次 (需静音)", null, (s, e) => ManualQueryOnce());
+        var openLogItem = new ToolStripMenuItem("查看日志 (battery.log)", null, (s, e) => OpenLogFile());
         autoStartItem = new ToolStripMenuItem("开机自动启动")
         {
             CheckOnClick = true,
@@ -242,6 +251,7 @@ class BlackSharkBatteryApp : ApplicationContext
         menu.Items.Add(modeItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(refreshItem);
+        menu.Items.Add(openLogItem);
         menu.Items.Add(autoStartItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(exitItem);
@@ -309,14 +319,56 @@ class BlackSharkBatteryApp : ApplicationContext
         catch { }
     }
 
+    private void Log(string msg)
+    {
+        try
+        {
+            lock (logLock)
+            {
+                if (File.Exists(logPath) && new FileInfo(logPath).Length > 1024 * 1024)
+                {
+                    File.WriteAllText(logPath, "");
+                }
+                File.AppendAllText(logPath, string.Format("[{0}] {1}{2}", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"), msg, Environment.NewLine));
+            }
+        }
+        catch { }
+    }
+
+    private void OpenLogFile()
+    {
+        try
+        {
+            if (!File.Exists(logPath)) File.WriteAllText(logPath, "");
+            Process.Start("notepad.exe", logPath);
+        }
+        catch { }
+    }
+
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        Log("System PowerModeChanged: " + e.Mode);
+    }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        Log("System SessionSwitch: " + e.Reason);
+    }
+
     private void HidListenerLoop()
     {
+        bool wasConnected = false;
         while (running)
         {
             int reportLen;
             string path = NativeHid.FindDevicePath(RAZER_VID, BLACKSHARK_PS_PID, VENDOR_USAGE_PAGE, VENDOR_USAGE, out reportLen);
             if (path == null)
             {
+                if (wasConnected)
+                {
+                    Log("HID dongle disconnected (device not found)");
+                    wasConnected = false;
+                }
                 uiContext.Post(_ => OnDongleDisconnected(), null);
                 Thread.Sleep(3000);
                 continue;
@@ -328,10 +380,16 @@ class BlackSharkBatteryApp : ApplicationContext
                 {
                     if (handle.IsInvalid)
                     {
+                        Log("HID CreateFile failed (err=" + Marshal.GetLastWin32Error() + ")");
                         Thread.Sleep(3000);
                         continue;
                     }
                     activeHidHandle = handle;
+                    if (!wasConnected)
+                    {
+                        Log("HID dongle opened (reportLen=" + reportLen + ")");
+                        wasConnected = true;
+                    }
 
                     using (var fs = new FileStream(handle, FileAccess.Read, reportLen, false))
                     {
@@ -339,15 +397,19 @@ class BlackSharkBatteryApp : ApplicationContext
                         while (running)
                         {
                             int n = fs.Read(buf, 0, buf.Length);
-                            if (n <= 0) break;
+                            if (n <= 0)
+                            {
+                                Log("HID read returned " + n + " (stream ended)");
+                                break;
+                            }
                             ParseHidReport(buf, n);
                         }
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Device unplugged or handle closed on exit
+                if (running) Log("HID listener exception: " + ex.Message);
             }
             finally
             {
@@ -379,6 +441,7 @@ class BlackSharkBatteryApp : ApplicationContext
 
         if (id == 0x21 && val <= 100)
         {
+            Log(string.Format("HID Push: Battery={0}% (dir={1})", val, report[13]));
             uiContext.Post(_ =>
             {
                 currentLevel = val;
@@ -391,6 +454,8 @@ class BlackSharkBatteryApp : ApplicationContext
         }
         else if (id == 0x2a && val <= 2)
         {
+            string csName = val == 1 ? "Charging" : (val == 2 ? "Full" : "Discharging");
+            Log(string.Format("HID Push: ChargeState={0} ({1}, dir={2})", val, csName, report[13]));
             uiContext.Post(_ =>
             {
                 isCharging = (val == 1);
@@ -484,6 +549,7 @@ class BlackSharkBatteryApp : ApplicationContext
 
         if (level >= 0)
         {
+            Log(string.Format("HeadsetControl Query: Level={0}%, Status={1}, Voltage={2}", level, status, voltage));
             currentLevel = level;
             hasFreshReading = true;
             if (initTimer != null) initTimer.Stop();
@@ -492,6 +558,10 @@ class BlackSharkBatteryApp : ApplicationContext
             lastUpdateTime = DateTime.Now.ToString("HH:mm");
             lastSource = "初始读取";
             RefreshTrayUI(true);
+        }
+        else
+        {
+            Log(string.Format("HeadsetControl Query: Unavailable (Status={0})", string.IsNullOrEmpty(status) ? "NONE" : status));
         }
     }
 
@@ -582,7 +652,10 @@ class BlackSharkBatteryApp : ApplicationContext
 
     private void ExitApp()
     {
+        Log("App exiting");
         running = false;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         if (initTimer != null) initTimer.Stop();
         try { if (activeHidHandle != null && !activeHidHandle.IsClosed) activeHidHandle.Close(); } catch { }
         notifyIcon.Visible = false;
