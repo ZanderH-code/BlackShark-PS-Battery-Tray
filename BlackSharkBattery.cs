@@ -227,7 +227,7 @@ class BlackSharkBatteryApp : ApplicationContext
         logPath = Path.Combine(baseDir, "battery.log");
         startupLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "BlackSharkBatteryTray.lnk");
 
-        Log("App started (v2.1.0)");
+        Log("App started (v2.2.0)");
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
 
@@ -237,6 +237,7 @@ class BlackSharkBatteryApp : ApplicationContext
         statusItem = new ToolStripMenuItem("正在监听耳机推送...") { Enabled = false };
         modeItem = new ToolStripMenuItem("模式: 纯被动 HID 监听 (零断音)") { Enabled = false };
         var refreshItem = new ToolStripMenuItem("手动读取一次 (需静音)", null, (s, e) => ManualQueryOnce());
+        var restartDongleItem = new ToolStripMenuItem("重启 2.4G 接收器 (恢复声音)", null, (s, e) => RestartDongle());
         var openLogItem = new ToolStripMenuItem("查看日志 (battery.log)", null, (s, e) => OpenLogFile());
         autoStartItem = new ToolStripMenuItem("开机自动启动")
         {
@@ -251,6 +252,7 @@ class BlackSharkBatteryApp : ApplicationContext
         menu.Items.Add(modeItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(refreshItem);
+        menu.Items.Add(restartDongleItem);
         menu.Items.Add(openLogItem);
         menu.Items.Add(autoStartItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -343,6 +345,39 @@ class BlackSharkBatteryApp : ApplicationContext
             Process.Start("notepad.exe", logPath);
         }
         catch { }
+    }
+
+    private async void RestartDongle()
+    {
+        Log("User requested 2.4G dongle restart");
+        try
+        {
+            // Release HID handle first so PnP restart is clean
+            try { if (activeHidHandle != null && !activeHidHandle.IsClosed) activeHidHandle.Close(); } catch { }
+
+            await Task.Run(() =>
+            {
+                // Find the connected USB\VID_1532&PID_1014 composite device instance ID and restart it
+                string cmd = "$d = Get-PnpDevice -Status OK | Where-Object { $_.InstanceId -match '^USB\\\\VID_1532&PID_1014\\\\' } | Select-Object -First 1; if ($d) { pnputil /restart-device $d.InstanceId }";
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"" + cmd + "\"",
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(10000);
+                }
+            });
+            Log("2.4G dongle restart command completed");
+        }
+        catch (Exception ex)
+        {
+            Log("2.4G dongle restart cancelled/failed: " + ex.Message);
+        }
     }
 
     private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
